@@ -1,0 +1,227 @@
+# app.py
+import os, re, json, asyncio
+from typing import List, Dict, Any, Optional
+
+import httpx
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse, JSONResponse
+
+# --------------------------
+# Providers: OpenAI or Ollama
+# --------------------------
+class LLMProviderBase:
+    def __init__(self, model: Optional[str] = None):
+        self.model = model
+
+    async def chat(self, messages: List[Dict[str, str]]) -> str:
+        raise NotImplementedError()
+
+class OpenAIProvider(LLMProviderBase):
+    def __init__(self, model: Optional[str] = None):
+        super().__init__(model or os.getenv("OPENAI_MODEL", "gpt-4o-mini"))
+        self.api_key = os.getenv("OPENAI_API_KEY")
+        if not self.api_key:
+            raise RuntimeError("OPENAI_API_KEY is required")
+        self.base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+
+    async def chat(self, messages: List[Dict[str, str]]) -> str:
+        url = f"{self.base_url}/chat/completions"
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        payload = {"model": self.model, "messages": messages}
+        async with httpx.AsyncClient(timeout=60) as client:
+            r = await client.post(url, headers=headers, json=payload)
+            r.raise_for_status()
+            data = r.json()
+            return data["choices"][0]["message"]["content"]
+
+class OllamaProvider(LLMProviderBase):
+    def __init__(self, model: Optional[str] = None):
+        super().__init__(model or os.getenv("OLLAMA_MODEL", "llama3.1"))
+        self.base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+
+    async def chat(self, messages: List[Dict[str, str]]) -> str:
+        url = f"{self.base_url}/api/chat"
+        payload = {"model": self.model, "messages": messages}
+        async with httpx.AsyncClient(timeout=120) as client:
+            r = await client.post(url, json=payload)
+            r.raise_for_status()
+            data = r.json()
+            return data.get("message", {}).get("content", "")
+
+def get_chat_provider():
+    provider = os.getenv("PROVIDER", "openai").lower()
+    model = os.getenv("MODEL", "") or None
+    if provider == "ollama":
+        return OllamaProvider(model=model)
+    return OpenAIProvider(model=model)
+
+# --------------------------
+# Calculator tool (safe eval)
+# --------------------------
+import ast, operator as op
+_ALLOWED = {
+    ast.Add: op.add, ast.Sub: op.sub, ast.Mult: op.mul, ast.Div: op.truediv,
+    ast.Pow: op.pow, ast.Mod: op.mod, ast.USub: op.neg, ast.UAdd: op.pos
+}
+def _eval(node):
+    if isinstance(node, ast.Num): return node.n
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _ALLOWED:
+        return _ALLOWED[type(node.op)](_eval(node.operand))
+    if isinstance(node, ast.BinOp) and type(node.op) in _ALLOWED:
+        return _ALLOWED[type(node.op)](_eval(node.left), _eval(node.right))
+    if isinstance(node, ast.Expression): return _eval(node.body)
+    raise ValueError("Unsupported expression")
+def calc(expression: str):
+    tree = ast.parse(expression, mode="eval")
+    return _eval(tree)
+
+# --------------------------
+# Runway video tool
+# --------------------------
+class RunwayVideoProvider:
+    def __init__(self):
+        self.api_key = os.getenv("RUNWAY_API_KEY", "")
+        self.base_url = os.getenv("RUNWAY_BASE_URL", "https://api.runwayml.com").rstrip("/")
+        if not self.api_key:
+            raise RuntimeError("RUNWAY_API_KEY is required")
+
+    def _headers(self):
+        return {"Authorization": f"Bearer {self.api_key}"}
+
+    async def _post(self, client: httpx.AsyncClient, path: str, body: Dict[str, Any]):
+        r = await client.post(f"{self.base_url}{path}", headers=self._headers(), json=body)
+        r.raise_for_status()
+        return r.json()
+
+    async def _get(self, client: httpx.AsyncClient, path: str):
+        r = await client.get(f"{self.base_url}{path}", headers=self._headers())
+        r.raise_for_status()
+        return r.json()
+
+    async def _poll(self, client: httpx.AsyncClient, task_id: str) -> Dict[str, Any]:
+        data = await self._get(client, f"/v1/tasks/{task_id}")
+        status = (data.get("status") or "").upper()
+        if status in ("SUCCEEDED", "COMPLETED"):
+            output = data.get("output") or []
+            url = output[0] if output else None
+            return {"status": "completed", "id": task_id, "url": url}
+        if status in ("FAILED", "CANCELED"):
+            return {"status": "failed", "id": task_id}
+        return {"status": "processing", "id": task_id}
+
+    async def text_to_image(self, client: httpx.AsyncClient, prompt: str) -> Optional[str]:
+        data = await self._post(client, "/v1/text_to_image", {"prompt": prompt})
+        task_id = data.get("id")
+        if not task_id:
+            return None
+        for _ in range(10):
+            info = await self._poll(client, task_id)
+            if info["status"] == "completed" and info.get("url"):
+                return info["url"]
+            if info["status"] == "failed":
+                return None
+            await asyncio.sleep(1.5)
+        return None
+
+    async def generate(self, *, prompt: str, seconds: int = 4, image_url: Optional[str] = None) -> Dict[str, Any]:
+        async with httpx.AsyncClient(timeout=120) as client:
+            if not image_url:
+                image_url = await self.text_to_image(client, prompt)
+            if not image_url:
+                raise RuntimeError("Runway image_to_video requires an image.")
+            payload = {"image": image_url, "prompt": prompt or "Animate this image", "duration": seconds}
+            resp = await self._post(client, "/v1/image_to_video", payload)
+            return {"status": "processing", "id": resp.get("id")}
+
+    async def fetch(self, job_id: str) -> Dict[str, Any]:
+        async with httpx.AsyncClient(timeout=120) as client:
+            return await self._poll(client, job_id)
+
+def get_video_provider():
+    return RunwayVideoProvider()
+
+# --------------------------
+# FastAPI app + UI
+# --------------------------
+SYSTEM_PROMPT = """
+You are BetterBot, a helpful, precise assistant with access to tools.
+TOOLS:
+- calculator(expression: string)
+- video(prompt: string, seconds?: number=4, image_url?: string)
+If you need a tool, reply ONLY with JSON inside <tool_call>...</tool_call>.
+"""
+
+TOOL_RE = re.compile(r"<tool_call>(\{.*?\})</tool_call>", re.DOTALL)
+def parse_tool_call(text: str): 
+    m = TOOL_RE.search(text)
+    return json.loads(m.group(1)) if m else None
+
+app = FastAPI()
+
+INDEX_HTML = """<!DOCTYPE html>
+<html><head><meta charset='utf-8'><script src="https://cdn.tailwindcss.com"></script></head>
+<body class="bg-gray-50 min-h-screen">
+<div class="max-w-3xl mx-auto p-4">
+<h1 class="text-2xl font-bold mb-4">🤖 BetterBot</h1>
+<div id="messages" class="space-y-2 mb-4"></div>
+<form id="chatForm" class="space-y-2">
+<textarea id="input" rows="3" class="w-full border rounded-xl p-2"></textarea>
+<button class="px-4 py-2 bg-black text-white rounded-xl">Send</button>
+</form>
+</div>
+<script>
+const messagesEl=document.getElementById('messages');
+const form=document.getElementById('chatForm');
+const input=document.getElementById('input');
+function add(role,text){const d=document.createElement('div');d.textContent=role+": "+text;messagesEl.appendChild(d);}
+form.addEventListener('submit',async e=>{
+ e.preventDefault();
+ const content=input.value.trim();if(!content)return;
+ add("You",content);input.value="";
+ const res=await fetch("/api/chat",{method:"POST",headers:{'Content-Type':'application/json'},body:JSON.stringify({messages:[...Array.from(messagesEl.children).map(c=>{const t=c.textContent;return t.startsWith('You')?{role:'user',content:t.slice(4)}:{role:'assistant',content:t.slice(5)};}),{role:'user',content} ]})});
+ const data=await res.json();
+ let reply=data.answer;
+ if(data.video_url){reply += "\\n[Video ready: "+data.video_url+"]";}
+ if(data.video_job){reply += "\\n(Video still rendering, job_id="+data.video_job+")";}
+ add("Bot",reply);
+});
+</script></body></html>"""
+
+@app.get("/", response_class=HTMLResponse)
+async def index(): return INDEX_HTML
+
+@app.post("/api/chat")
+async def chat(payload: Dict[str, Any]):
+    messages = payload.get("messages", [])
+    if not messages: messages=[{"role":"user","content":"Hello"}]
+    convo=[{"role":"system","content":SYSTEM_PROMPT}]+messages
+    provider=get_chat_provider()
+    first=await provider.chat(convo)
+    tool=parse_tool_call(first)
+    answer,video_url,video_job=first,None,None
+    if tool:
+        if tool["tool"]=="calculator":
+            try:
+                result=calc(tool["input"])
+                convo+=[{"role":"assistant","content":first},{"role":"tool","content":f"calculator_result: {result}"}]
+                answer=await provider.chat(convo)
+            except Exception as e:
+                answer=f"Error in calculator: {e}"
+        elif tool["tool"]=="video":
+            v=tool["input"] if isinstance(tool["input"],dict) else {"prompt":str(tool["input"])}
+            runway=get_video_provider()
+            job=await runway.generate(prompt=v.get("prompt",""),seconds=int(v.get("seconds",4)),image_url=v.get("image_url"))
+            job_id=job.get("id"); status=job.get("status"); total=0
+            while status!="completed" and total<60 and job_id:
+                await asyncio.sleep(3); total+=3
+                info=await runway.fetch(job_id); status=info.get("status","processing")
+                if status=="completed": video_url=info.get("url"); break
+                if status=="failed": break
+            convo+=[{"role":"assistant","content":first},{"role":"tool","content":f"video_result: {video_url or '(processing) job_id='+job_id}"}]
+            answer=await provider.chat(convo)
+            if not video_url: video_job=job_id
+    return JSONResponse({"answer":answer,"video_url":video_url,"video_job":video_job})
+fastapi
+uvicorn[standard]
+httpx
+"initial commit"
